@@ -12,10 +12,35 @@ import azure.functions as func
 import requests
 from azure.identity import ManagedIdentityCredential
 from azure.storage.blob import BlobServiceClient, ContentSettings
+from pdfminer.pdfdocument import (
+    PDFPasswordIncorrect,
+    PDFTextExtractionNotAllowed,
+)
+from pdfminer.pdfparser import PDFSyntaxError
+from pdfminer.psparser import PSEOF, PSSyntaxError
+
+from order_pdf_parser import extract_order
 
 app = func.FunctionApp()
 
 MAX_PDF_BYTES = 20 * 1024 * 1024
+
+DOCUMENT_ERRORS = (
+    ValueError,
+    PDFPasswordIncorrect,
+    PDFTextExtractionNotAllowed,
+    PDFSyntaxError,
+    PSEOF,
+    PSSyntaxError,
+)
+
+
+def discard_pdf(media_id: str, reason: str) -> None:
+    logging.warning(
+        "WhatsApp: PDF descartado. media_id=%s motivo=%s",
+        media_id,
+        reason,
+    )
 
 
 def save_pdf(service: BlobServiceClient, message: dict) -> None:
@@ -27,7 +52,7 @@ def save_pdf(service: BlobServiceClient, message: dict) -> None:
     if not media_id.isdigit():
         raise ValueError("Identificador de adjunto inválido")
 
-    # Obtiene una URL nueva para descargar el archivo.
+    # Obtener una URL nueva para descargar el archivo.
     with requests.get(
         f"https://graph.facebook.com/v27.0/{media_id}",
         headers=headers,
@@ -37,10 +62,12 @@ def save_pdf(service: BlobServiceClient, message: dict) -> None:
         media = response.json()
 
     if media.get("mime_type") != "application/pdf":
-        raise ValueError("El adjunto no es un PDF")
+        discard_pdf(media_id, "El adjunto no es un PDF")
+        return
 
     if int(media.get("file_size", 0)) > MAX_PDF_BYTES:
-        raise ValueError("El PDF supera el límite de 20 MB")
+        discard_pdf(media_id, "El PDF supera el límite de 20 MB")
+        return
 
     media_url = media["url"]
     parsed_url = urlparse(media_url)
@@ -79,14 +106,21 @@ def save_pdf(service: BlobServiceClient, message: dict) -> None:
                 size += len(chunk)
 
                 if size > MAX_PDF_BYTES:
-                    raise ValueError("El PDF supera el límite de 20 MB")
+                    discard_pdf(
+                        media_id,
+                        "El PDF supera el límite de 20 MB",
+                    )
+                    return
 
                 digest.update(chunk)
                 file.write(chunk)
 
-        # Comprueba la integridad usando el hash del webhook.
+        # Un fallo de integridad puede deberse a la transferencia:
+        # se propaga como error técnico para permitir el reintento.
         expected_hash = document.get("sha256")
-        actual_hash = base64.b64encode(digest.digest()).decode("ascii")
+        actual_hash = base64.b64encode(
+            digest.digest()
+        ).decode("ascii")
 
         if expected_hash and not hmac.compare_digest(
             actual_hash, expected_hash
@@ -96,11 +130,41 @@ def save_pdf(service: BlobServiceClient, message: dict) -> None:
         file.seek(0)
 
         if file.read(5) != b"%PDF-":
-            raise ValueError("El archivo no tiene cabecera PDF")
+            discard_pdf(
+                media_id,
+                "El archivo no tiene cabecera PDF",
+            )
+            return
 
+        # Validar la plantilla antes de guardar el documento.
         file.seek(0)
 
-        # El ID mantiene una única ruta por adjunto.
+        try:
+            order = extract_order(file.read())
+        except DOCUMENT_ERRORS as exc:
+            # Los ValueError del extractor contienen motivos
+            # controlados. Para errores de la librería no registrar
+            # contenido interno del documento.
+            reason = (
+                str(exc)
+                if isinstance(exc, ValueError)
+                else f"PDF no legible o protegido ({type(exc).__name__})"
+            )
+            discard_pdf(media_id, reason)
+            return
+
+        logging.info(
+            "WhatsApp: pedido validado. "
+            "media_id=%s lineas=%s parser_version=%s",
+            media_id,
+            len(order["lines"]),
+            order["parser_version"],
+        )
+
+        # La validación ha consumido el archivo.
+        # Volver al principio antes de subirlo.
+        file.seek(0)
+
         blob_name = f"documents/{media_id}.pdf"
 
         blob = service.get_blob_client(
@@ -225,7 +289,8 @@ def whatsapp_receive(req: func.HttpRequest) -> func.HttpResponse:
                 account_url=os.environ["AZURE_STORAGE_ACCOUNT_URL"],
                 credential=credential,
             ) as service:
-                # Conserva el evento completo antes de descargar adjuntos.
+                # Conservar el evento JSON.
+                # Los PDF descartados no se suben a Blob.
                 blob = service.get_blob_client(
                     container=os.environ["AZURE_STORAGE_CONTAINER"],
                     blob=blob_name,
@@ -244,7 +309,6 @@ def whatsapp_receive(req: func.HttpRequest) -> func.HttpResponse:
                     blob_name,
                 )
 
-                # Procesa únicamente documentos PDF.
                 for entry in payload.get("entry", []):
                     for change in entry.get("changes", []):
                         value = change.get("value", {})
@@ -258,10 +322,12 @@ def whatsapp_receive(req: func.HttpRequest) -> func.HttpResponse:
                             ):
                                 save_pdf(service, message)
 
-    except Exception:
-        # No registra URLs ni tokens de acceso.
+    except Exception as exc:
+        # Registrar solo el tipo de error:
+        # no exponer tokens ni URLs de descarga.
         logging.error(
-            "WhatsApp: fallo al guardar el evento o descargar el PDF"
+            "WhatsApp: fallo técnico al procesar el evento. tipo=%s",
+            type(exc).__name__,
         )
         return func.HttpResponse(
             "Error al procesar el evento",
